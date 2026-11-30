@@ -326,7 +326,120 @@ I selected the random forest because it had the lowest validation cost (INR 53,1
 
 ## Part C
 
-*To be completed.*
+Part C groups subscribers into segments, builds a model that predicts how much a subscriber will recharge next cycle, and combines it with the Part B churn probabilities to rank the subscribers whose loss would cost the most revenue. It reads `data/clean/subscribers.csv` (Part A) and `outputs/test_scores.csv` (Part B).
+
+### K-means clustering
+
+All 2,400 clean subscribers were clustered on three columns, `tenure_months`, `hours_watched_per_week` and `monthly_recharge_inr`, after standardising them with `StandardScaler` (K-means uses distances, so the columns must be on the same scale). The churn label is not used to build the clusters. For every K from 2 to 8, `KMeans(n_clusters=K, n_init=10, random_state=42)` was fitted:
+
+| K | Inertia | Silhouette | Drop in inertia vs previous K |
+|---|---|---|---|
+| 2 | 3728.2 | 0.420 | |
+| 3 | 2813.0 | 0.346 | 24.5% |
+| 4 | 2193.9 | 0.340 | 22.0% |
+| 5 | 1781.1 | 0.343 | 18.8% |
+| 6 | 1502.5 | 0.344 | 15.6% |
+| 7 | 1292.8 | 0.364 | 14.0% |
+| 8 | 1191.4 | 0.336 | 7.8% |
+
+**Reading the elbow.** There is no single sharp elbow. The largest drops in inertia are at K = 3 and K = 4 (24.5% and 22.0%), and the gains then shrink steadily to 7.8% at K = 8. The silhouette scores for K = 3, 4 and 5 are almost identical (0.346, 0.340, 0.343), so they do not separate those options.
+
+**Chosen K = 4.** The elbow still shows a large drop at 4, the silhouette is as good as for 3 or 5, and four segments are easy for a retention team to understand and act on (K = 3 is coarse, and K = 5 gives a fifth group that is hard to act on differently).
+
+K = 8 always has lower inertia than K = 2 because adding clusters can only move the centres closer to their subscribers, and with enough clusters inertia would reach zero, so low inertia alone would always favour the largest K. K = 2 has the best silhouette (0.420) because the data splits roughly into two broad groups, but two groups are too coarse to give the retention desk different actions. Neither fact alone picks K, so the choice combines the elbow, the similar silhouette scores for K = 3 to 5, and business interpretability.
+
+### Segment profiles, names and assignment
+
+The churn label is used here only to describe the segments. Cluster numbers are only labels and have no order, so the segments are named by rule from their profiles and not from their numbers.
+
+| Segment name | Cluster id | Size | Mean tenure (months) | Mean hours per week | Mean monthly recharge (INR) | Churn rate |
+|---|---|---|---|---|---|---|
+| Low-Usage Budget | 0 | 593 | 23.58 | 7.08 | 301.33 | 22% |
+| At-Risk | 3 | 784 | 6.32 | 14.85 | 513.51 | 33% |
+| Engaged Regulars | 1 | 543 | 34.16 | 22.24 | 559.73 | 13% |
+| Premium | 2 | 480 | 34.20 | 33.64 | 942.32 | 11% |
+
+**Premium** is the segment with the highest mean monthly recharge, and **At-Risk** is the segment with the highest churn rate (mostly newer subscribers). Of the remaining two, the one with more viewing hours is Engaged Regulars and the other is Low-Usage Budget.
+
+| Segment | Recommended action |
+|---|---|
+| Premium | Protect with loyalty perks and early-renewal benefits; do not discount. |
+| At-Risk | Proactive retention offer and a welcome call in the first months of tenure. |
+| Engaged Regulars | Upsell HD and sports add-ons; keep them happy with content alerts. |
+| Low-Usage Budget | Engagement nudges and a plan-fit review before they drift away. |
+
+**Assigning a new subscriber by hand** (tenure 4 months, 15 hours per week, monthly recharge INR 520):
+
+1. Scale it with the fitted scaler (subtract each column's mean, divide by its standard deviation): (-1.206, -0.323, -0.143).
+2. Compute the Euclidean distance to each of the four centroids: At-Risk 0.153, Low-Usage Budget 1.708, Engaged Regulars 2.094, Premium 3.117.
+3. Take the nearest: **At-Risk** (cluster 3), which is plausible for a subscriber with only 4 months of tenure.
+
+`kmeans.predict` gives the same answer (cluster 3), which confirms the hand computation. `outputs/segments.csv` has 2,400 rows with the columns `subscriber_id`, `segment_id` and `segment_name`.
+
+### Collinearity and the spend model
+
+**(a) Correlation of the viewing columns.**
+
+| | hours_watched_per_week | hd_hours_per_week | sports_hours_per_week | channels_watched |
+|---|---|---|---|---|
+| hours_watched_per_week | 1.000 | 0.979 | 0.947 | 0.938 |
+| hd_hours_per_week | 0.979 | 1.000 | 0.927 | 0.921 |
+| sports_hours_per_week | 0.947 | 0.927 | 1.000 | 0.891 |
+| channels_watched | 0.938 | 0.921 | 0.891 | 1.000 |
+
+Pairs with absolute correlation above 0.9: hours and HD (0.979), hours and sports (0.947), hours and channels (0.938), HD and sports (0.927), HD and channels (0.921). Sports and channels (0.891) is below the line. These columns mostly describe one idea, how heavy a viewer the subscriber is.
+
+**(b) The spend model.** The target is `next_cycle_recharge_inr`, which is known only for subscribers who stayed, so only the 1,886 subscribers with `churned = 0` are used. The seven features are `monthly_recharge_inr`, `tenure_months`, `hours_watched_per_week`, `hd_hours_per_week`, `sports_hours_per_week`, `channels_watched` and `support_calls_90d`. The split is `train_test_split(test_size=0.2, random_state=42)`, which gives 1,508 train rows and 378 test rows. Each model is a pipeline of `StandardScaler` and the model. The alpha of Ridge and Lasso (`max_iter=10000`) was chosen with `GridSearchCV(cv=5, scoring="r2")` over {0.001, 0.01, 0.1, 0.5, 1, 2, 3, 10, 30, 100} on the training rows.
+
+| Model | Best alpha | CV R² | Test R² | Test MAE | Test RMSE |
+|---|---|---|---|---|---|
+| Linear regression | none | 0.9941 | 0.993 | 20.16 | 24.70 |
+| Ridge | 0.01 | 0.9941 | 0.993 | 20.16 | 24.70 |
+| Lasso | 0.1 | 0.9941 | 0.993 | 20.11 | 24.65 |
+
+All three predict equally well: an R² of 0.993 means about 99.3% of the variation in next-cycle recharge is explained, and the average error is about INR 20.
+
+**(c) What Lasso removes.** The Lasso coefficients on the standardised features are: monthly_recharge_inr 269.600, tenure_months 0, hours_watched_per_week 0, hd_hours_per_week 30.980, sports_hours_per_week 23.867, channels_watched 0, support_calls_90d -0.931. The coefficients that are exactly zero are **tenure_months, hours_watched_per_week and channels_watched**.
+
+Lasso's penalty charges a cost for every coefficient that is not zero, so when several features carry almost the same information it keeps the one that explains the target best and drops the redundant ones. The viewing columns are highly correlated (hours is 0.94 to 0.98 correlated with HD, sports and channels), so once HD and sports hours are in the model, `hours_watched_per_week` and `channels_watched` add almost nothing and are removed.
+
+**(d) Stability experiment.** Five random 80% subsamples of the training rows (`X_train.sample(frac=0.8, random_state=k)` for k = 0 to 4) were used to refit a `StandardScaler` + `LinearRegression` pipeline and a `StandardScaler` + `Ridge(alpha=30)` pipeline. The table shows the coefficient of `hours_watched_per_week` (on standardised data):
+
+| Subsample k | Linear regression | Ridge (alpha = 30) |
+|---|---|---|
+| 0 | -5.731 | 13.260 |
+| 1 | -1.712 | 15.554 |
+| 2 | -4.839 | 13.581 |
+| 3 | -7.736 | 13.024 |
+| 4 | -4.733 | 13.786 |
+
+The population standard deviation (`np.std`, ddof = 0) across the five fits is **1.95 for linear regression and 0.90 for Ridge**. (With the sample standard deviation, ddof = 1, the values are 2.17 and 1.00. The ddof = 0 values are used in this report.) When features are correlated, ordinary regression can split their shared effect between them in many different ways, so individual coefficients swing from sample to sample and can even change sign (here the linear-regression coefficient is negative, which would wrongly suggest that more viewing hours reduce recharge). A single coefficient should therefore not be trusted or read as a business effect, whereas Ridge's penalty keeps the coefficients steadier.
+
+### Revenue at risk
+
+For the 480 test subscribers of Part B, the next-cycle recharge was predicted with the best Ridge pipeline (alpha = 0.01) for every test subscriber, including those who left. Then `revenue_at_risk_inr = churn_probability x predicted_next_recharge_inr`. The 15 subscribers with the highest revenue at risk are written to `outputs/retention_priority.csv`:
+
+| subscriber_id | churn_probability | predicted_next_recharge_inr | revenue_at_risk_inr | segment_name | churned |
+|---|---|---|---|---|---|
+| TP00798 | 0.818 | 973.6 | 796.0 | Premium | 1 |
+| TP02346 | 0.727 | 1012.1 | 735.8 | Premium | 1 |
+| TP02228 | 0.583 | 1194.1 | 695.9 | Premium | 1 |
+| TP00923 | 0.532 | 1298.8 | 690.8 | Premium | 1 |
+| TP00986 | 0.705 | 908.7 | 640.2 | At-Risk | 1 |
+| TP00453 | 0.576 | 1037.1 | 597.2 | At-Risk | 1 |
+| TP00061 | 0.689 | 866.4 | 596.7 | At-Risk | 1 |
+| TP01620 | 0.653 | 893.4 | 583.6 | At-Risk | 1 |
+| TP00188 | 0.657 | 784.1 | 515.3 | Engaged Regulars | 1 |
+| TP02317 | 0.443 | 1116.0 | 494.3 | Premium | 1 |
+| TP01548 | 0.366 | 1320.7 | 483.7 | Premium | 0 |
+| TP01015 | 0.402 | 1195.1 | 480.6 | Premium | 0 |
+| TP00834 | 0.651 | 726.8 | 473.4 | At-Risk | 1 |
+| TP00447 | 0.443 | 1059.2 | 469.8 | At-Risk | 0 |
+| TP02113 | 0.745 | 621.6 | 463.3 | Engaged Regulars | 1 |
+
+The sum of the revenue at risk of these 15 subscribers is **INR 8,717**, and **12 of the 15 actually churned** (the base rate in the test set is about 21%, and the acceptance bar is at least 9). The list contains 7 Premium, 6 At-Risk and 2 Engaged Regulars subscribers.
+
+This list is built from test-set subscribers whose outcome is already known, so it illustrates the method and is not a forward-looking evaluation.
 
 ## Part D
 
@@ -335,3 +448,4 @@ I selected the random forest because it had the lowest validation cost (INR 53,1
 ## Limitations and Next Steps
 
 *To be completed.*
+
