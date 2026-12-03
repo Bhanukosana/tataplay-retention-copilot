@@ -9,13 +9,15 @@ This project builds a retention and support copilot for a fictional DTH (satelli
 | A | Audit, clean and store the raw data; answer business questions with SQL | `data/raw/*.csv` | `data/clean/*.csv`, `data/tataplay.db`, `sql/queries.sql` |
 | B | Churn prediction model | clean data | `outputs/churn_model.joblib`, `outputs/test_scores.csv` |
 | C | Customer segments and revenue at risk | Part B output | `outputs/segments.csv`, `outputs/retention_priority.csv` |
-| D | Language-model pipelines, policy assistant and retention briefs | Parts A to C | `outputs/*` for Part D |
+| D | Language-model client, ticket classifier, validated extraction, policy assistant (RAG) and retention briefs | Parts A to C | `outputs/ticket_classification.csv`, `outputs/ticket_extractions.jsonl`, `outputs/rag_eval.csv`, `outputs/retention_briefs.jsonl` |
 
-The libraries used are pandas, numpy, scikit-learn, joblib, pydantic, langchain-core and chromadb, with Python's built-in `sqlite3`. Exact versions are in `requirements.txt`. `mock_llm.py` stands in for a hosted language-model API so that every run is offline and repeatable.
+The libraries used are pandas, numpy, scikit-learn, joblib, pydantic, langchain-core and chromadb, with Python's built-in `sqlite3`. Exact versions are in `requirements.txt`. `mock_llm.py` stands in for a hosted language-model API so that every run is offline and repeatable. Shared code lives in `features.py` (feature building, split, preprocessor), `llm_client.py` (the chat client) and `rag.py` (chunking, ChromaDB index, retrieval).
+
+**Versions used:** Python 3.13.3, pandas 3.1.1, numpy 2.5.5, scikit-learn 1.9.1, pydantic 2.14.4, langchain-core 1.8.5, chromadb 1.5.9, sentence-transformers 6.3.0 (model all-MiniLM-L6-v2), joblib 1.6.0. The full pinned list is in `requirements.txt`.
 
 ## Reproduce
 
-Run these commands in order from the repository root. Parts A and B are complete; the commands for Parts C and D will be added as those parts are finished.
+Run these commands in order from the repository root. All four parts are complete. The first run of step 22 downloads the embedding model once (about 90 MB, no key or account) and needs an internet connection.
 
 1. `python -m venv .venv`
 2. Activate the environment: `.venv\Scripts\activate` (Windows) or `source .venv/bin/activate` (macOS/Linux)
@@ -31,6 +33,15 @@ Run these commands in order from the repository root. Parts A and B are complete
 12. `python part_b_tune.py` (writes `outputs/tuned_models.joblib`)
 13. `python part_b_threshold.py` (writes `outputs/threshold_choice.json`)
 14. `python part_b_finalize.py` (writes `outputs/churn_model.joblib` and `outputs/test_scores.csv`)
+15. `python part_c_kmeans.py`
+16. `python part_c_segments.py` (writes `outputs/segments.csv`)
+17. `python part_c_spend.py` (writes `outputs/spend_model_ridge.joblib`)
+18. `python part_c_revenue.py` (writes `outputs/retention_priority.csv`)
+19. `python part_d_client_demo.py`
+20. `python part_d_classify.py` (writes `outputs/ticket_classification.csv`)
+21. `python part_d_extract.py` (writes `outputs/ticket_extractions.jsonl`)
+22. `python part_d_rag.py` (writes `outputs/rag_eval.csv`)
+23. `python copilot.py` (writes `outputs/retention_briefs.jsonl`)
 
 ## Part A
 
@@ -443,7 +454,6 @@ This list is built from test-set subscribers whose outcome is already known, so 
 
 ## Part D
 
-
 Part D builds the language-model side of the Copilot. Every model call goes through the supplied offline `mock_llm.py`, so no key, account or network is needed for the language model. The pieces are: a reliable client (`llm_client.py`), a ticket classifier (`part_d_classify.py`), a validated extraction pipeline (`part_d_extract.py`), a retrieval-augmented policy assistant (`rag.py` and `part_d_rag.py`) and the Retention Copilot (`copilot.py`).
 
 ### Task 1: the chat client
@@ -619,5 +629,3 @@ These counts depend on the Part B model. One subscriber, TP01015, has a churn pr
 - Evaluate the classifier, extractor and policy assistant with a real language model and a much larger labelled question set, and monitor the number of `manual_review` tickets.
 - Add a human review queue for multi-intent tickets and for `manual_review` records, and re-check the retrieval threshold whenever the embedding model or the policy documents change.
 - Re-estimate the cost of a missed churner and a needless offer from actual finance data, since the threshold choice depends on those two numbers.
-
-
