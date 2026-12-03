@@ -443,9 +443,181 @@ This list is built from test-set subscribers whose outcome is already known, so 
 
 ## Part D
 
-*To be completed.*
+
+Part D builds the language-model side of the Copilot. Every model call goes through the supplied offline `mock_llm.py`, so no key, account or network is needed for the language model. The pieces are: a reliable client (`llm_client.py`), a ticket classifier (`part_d_classify.py`), a validated extraction pipeline (`part_d_extract.py`), a retrieval-augmented policy assistant (`rag.py` and `part_d_rag.py`) and the Retention Copilot (`copilot.py`).
+
+### Task 1: the chat client
+
+`llm_client.py` provides `call_llm(messages, temperature=0.0, max_tokens=300)`. It sends an `Authorization: Bearer ...` header and `Content-Type: application/json` with the payload (model `openai/gpt-4o-mini`, messages, temperature, max_tokens) to `mock_llm.post(mock_llm.URL, ...)` and returns the reply text only when the status is 200. **HTTP 429 is retried** at most 3 times, waiting `BASE_DELAY x 2**n` seconds before retry number n (n = 0, 1, 2; `BASE_DELAY = 0.05`). **HTTP 400, 401 and 404 raise a clear `LLMClientError` at once and are not retried**, because repeating a bad request, a bad key or a wrong address cannot fix it. If `finish_reason` is `"length"`, a warning is issued because the reply was cut off. Every function has a docstring.
+
+**Real endpoint by configuration.** The default is the offline mock. Setting the environment variable `LLM_MODE=live` makes the same function use `requests.post` instead, with the key read from the environment variable `LLM_API_KEY` (and optionally the address from `LLM_URL`). The code never contains a key. No live call is made by any script in this repository.
+
+The demonstrations in `part_d_client_demo.py` (`mock_llm.reset()` is called before each):
+
+| | What was done | Result |
+|---|---|---|
+| (a) | A request with no Authorization header; a request to a wrong URL | **401** and **404**. Through the client, both raise `LLMClientError` after exactly 1 call to `post`, so there is no retry. |
+| (b) | `max_tokens=3` | `finish_reason` is **"length"**; the reply is cut to `'I am'`, and `call_llm` issues a warning. |
+| (c) | "What is my name?" alone, then the same question after sending the earlier turn "My name is Asha." plus an assistant reply in the same messages list | "I do not know your name." and then "Your name is Asha." The model has no memory, so the caller must send the whole conversation every time. |
+| (d) | 30 simple calls in a loop after a reset | Exactly **3** rate-limited responses, all recovered by the retry, using **33** calls to `post` in total (30 + 3 retries). |
+
+### Task 2: prompt design and few-shot classification
+
+The classifier is `ChatPromptTemplate.from_messages(...) | llm_step | StrOutputParser()`, where `llm_step` is a plain function that converts the prompt value with `.to_messages()` (mapping `human` to `user` and `ai` to `assistant`), calls `call_llm` and returns the text. The 146 readable tickets of `tickets.csv` (the four `...` tickets are dropped) were run through three system prompts, with `mock_llm.reset()` before each run. The weak prompt is `TICKET CLASSIFIER. Classify the ticket.`; the zero-shot prompt starts with `TICKET CLASSIFIER`, gives a role and the task, lists exactly the four allowed labels (billing, signal, plan_change, cancellation), says to respond with only the label and not to create new labels; the few-shot prompt is the zero-shot prompt plus the 13 examples of `few_shot_examples.csv` in the format `Ticket: ...` then `Label: ...`.
+
+| Prompt | Valid labels | Correct | Accuracy | Rate-limited calls recovered |
+|---|---|---|---|---|
+| Weak | 0 of 146 | 0 | 0.00% | 18 |
+| Zero-shot | 146 of 146 | 123 | 84.25% | 18 |
+| Few-shot | 146 of 146 | 142 | 97.26% | 18 |
+
+`outputs/ticket_classification.csv` has 146 rows with `ticket_id`, `true_category`, `zero_shot` and `few_shot`.
+
+**The four tickets few-shot still gets wrong:**
+
+| Ticket | True | Few-shot | Text |
+|---|---|---|---|
+| T0041 | plan_change | billing | Subscriber ID TP01253. My last recharge went through fine, now I want to move to the Premium plan. |
+| T0094 | cancellation | signal | I want to cancel my subscription because the picture keeps freezing. |
+| T0110 | signal | cancellation | Subscriber ID TP00447. I do not want to cancel, but there is no signal since last night. |
+| T0136 | signal | cancellation | Subscriber ID TP02248. I do not want to cancel, but there is no signal since last night. Please help. |
+
+What they have in common is that each mentions two intents (a recharge and a plan change, a cancellation and a freezing picture, or a negated cancellation and a signal problem), and the model follows the first keyword it recognises. I would add few-shot examples that contain two intents, including negations such as "I do not want to cancel, but...", with the correct label, and add a rule to the prompt to classify by what the subscriber wants us to do and not by the first topic mentioned. If such tickets stay common, I would route multi-intent tickets to a human agent instead of forcing one label.
+
+Chain-of-thought prompting is worth its extra token cost when a task needs several reasoning steps, such as arithmetic, multi-hop questions or weighing conflicting rules, because writing out the steps improves accuracy. It is not needed here because classifying a ticket into four labels is a single pattern-matching step that few-shot examples already solve at 97%, and extra reasoning text would cost more tokens and break the "respond with only the label" format.
+
+### Task 3: validated structured extraction with retry
+
+`TicketRecord` is a Pydantic model with `subscriber_id` (optional string), `category` (a `Literal` of billing, signal, plan_change, cancellation, other), `urgency` (an integer with `Field(ge=1, le=5)`) and `wants_refund` (boolean). What Pydantic does with three hand-made inputs:
+
+| Input | Result |
+|---|---|
+| `urgency="3"` (a string) | Accepted and converted to the integer 3 |
+| `urgency=9` | `ValidationError`: field `urgency`, error type `less_than_equal` |
+| `category="refund"` | `ValidationError`: field `category`, error type `literal_error` |
+
+The chain is `prompt | llm_step | PydanticOutputParser(pydantic_object=TicketRecord)`. The system message starts with `TICKET EXTRACTOR` and embeds `parser.get_format_instructions()` through the prompt's `partial` method; the human message is exactly the ticket text with no prefix or suffix. All 150 tickets were processed in file order after `mock_llm.reset()`. When the parser raises `OutputParserException`, the model's bad reply is appended as an assistant message and a user message starting with `VALIDATION ERROR:` plus the error text is appended, and the call is repeated, at most 2 retries. A ticket that still fails is recorded as `manual_review` and the run carries on. `outputs/ticket_extractions.jsonl` has one line per ticket with `ticket_id`, `status`, `attempts` and the record (or `null`).
+
+| Outcome | Tickets |
+|---|---|
+| Valid on the first attempt | 118 |
+| Valid after one retry | 28 |
+| `manual_review` (the four `...` tickets) | 4 |
+
+First-attempt failures: **32** in total.
+
+| Kind of first-attempt failure | Count |
+|---|---|
+| Reply is not valid JSON: wrapped in chatty prose | 12 |
+| Reply is not valid JSON: unreadable ticket (`...`) | 4 |
+| Valid JSON that breaks the schema: urgency 7 (out of range) | 6 |
+| Valid JSON that breaks the schema: category outside the list | 10 |
+
+**23** rate-limited responses were recovered. Among the 146 valid records, **31** have `wants_refund` true and **75** have a null `subscriber_id`. The retry works because the model has no memory: the second call carries the whole conversation plus its own bad reply and the error text, which gives it what it needs to correct itself.
+
+In production, `manual_review` tickets would go to a human queue (for example a support agent's review list) with the original ticket text, the failed replies and the validation errors attached, so that the person can see what went wrong. They would also be logged, so that a rising number of manual reviews alerts the team to a prompt or model problem, and no ticket would be silently dropped or given an invented record.
+
+### Task 4: retrieval-augmented policy assistant
+
+**(a) Chunking.** `chunk_text(text, size=400, overlap=60)` starts chunks at 0, 340, 680, ... (every `size - overlap` characters), takes `text[start:start+size]`, and uses a start position only while `start + overlap < len(text)`. Applied to the five policy files it gives **13 chunks**: cancellation 2, plan change 3, recharge and refund 3, retention offers 3, technical support 2.
+
+**(b) Embed and store.** The chunks are stored in an in-memory `chromadb.Client()` collection with **cosine distance set explicitly** (Chroma's generic default is squared L2), unique chunk ids and metadata `{source, chunk}`. Similarity is reported as 1 minus the distance. **Embedding function used: `SentenceTransformerEmbeddingFunction` with `all-MiniLM-L6-v2`** (not the ONNX build). `retrieve(query, k=3)` returns source, similarity and text.
+
+**(c) Retrieval evaluation** on the 16 questions of `policy_eval.csv`:
+
+| Measure | Result |
+|---|---|
+| Answerable questions with the correct file in the top 3 | 12 of 12 |
+| Answerable questions with the correct file at rank 1 | 12 of 12 |
+| Top-1 similarity, 12 answerable questions | 0.334 to 0.637 (mean 0.514) |
+| Top-1 similarity, 4 unanswerable questions | 0.069, -0.047, 0.295, 0.304 |
+| Keyword baseline (shared words minus `mock_llm.STOP`, ties to the alphabetically first file), top-1 correct | 9 of 12 |
+
+The four unanswerable questions, with their top-1 similarity: "Is international roaming available on the mobile app?" 0.304 (nearest file plan_change_policy.txt), "Does the company offer a student discount?" 0.295 (retention_offers_policy.txt), "Who won the cricket world cup final?" 0.069 and "Give me a recipe for paneer butter masala." -0.047.
+
+Meaning-based search beats keyword matching here because the questions are worded differently from the policy text (for example "top-up money was deducted... get it back" against "recharge... debited... returned"), so keyword matching finds too few shared words and picked the wrong file for 3 of the 12 questions, whereas embeddings compare meaning and put the question and the right passage close together. The roaming question comes closest to being mistaken for an answerable one (0.304, only 0.030 below the lowest answerable question, 0.334), because it is about plans and features of the service, which overlaps with the plan-change policy text.
+
+**(d) Calibrate and ground.** The rejection threshold is the midpoint between the lowest answerable top-1 similarity (0.334) and the highest unanswerable one (0.304): **0.319**. Its margin is thin: the lowest answerable question is only 0.015 above it and the highest unanswerable only 0.015 below it, and the window between the two ranges is only 0.030 wide, so a different embedding build could move a borderline question. No question flipped in this run, and the threshold was tuned on the same 16 questions that it is evaluated on. `answer(question)` returns exactly `I don't have enough information to answer that.` without calling the model when the best similarity is below the threshold. Otherwise it sends a system message starting with `POLICY ASSISTANT` that says to answer using only the context below, and a user message of the form `CONTEXT:`, the three chunks each preceded by `[file name]`, `QUESTION:`, the question, and returns the answer and the sources. The ungrounded run uses the system message `POLICY ASSISTANT. Answer the question.` with no threshold.
+
+| Measure | Result |
+|---|---|
+| Grounded answers containing the expected fact (12 answerable) | 12 of 12 |
+| Unanswerable questions that get the fallback sentence | 4 of 4 |
+| Ungrounded prompt | The same confident invented answer for all 16 questions: "As of my last update, this is usually processed within 3 working days and the fee is typically INR 500." |
+
+`outputs/rag_eval.csv` has the columns `question`, `expected_file`, `top1_source`, `top1_similarity`, `hit_at_3`, `grounded_answer` and `ungrounded_answer`.
+
+**(e) Chunk size matters.** The collection was rebuilt with size 200 and overlap 30 (the same threshold, 0.319):
+
+| | 400 / 60 | 200 / 30 |
+|---|---|---|
+| Chunks | 13 | 25 |
+| Expected fact present in the top-3 chunks (12 answerable questions) | 12 of 12 | 11 of 12 |
+| Grounded answers containing the expected fact | 12 of 12 | 8 of 12 (also 8 of 12 with the threshold bypassed, so the loss comes from the retrieved text and not from rejection) |
+
+Smaller chunks lost information because the chunk boundaries cut sentences apart, so a fact can be separated from the words that say what it is about. A retrieved chunk is then a fragment, so the right sentence is missing from the top 3 for one question, and the model has less complete text to answer from for four more.
+
+### Task 5: the Retention Copilot
+
+`copilot.py` provides `build_brief(subscriber_id)` and, when run, processes the 15 subscribers of `outputs/retention_priority.csv`. For each subscriber it: (i) reads `tenure_months` and the number of failed recharges from the SQLite database with SQL, and builds the full feature row with the same function used in Part B (`features.add_recharge_features`, with `n_success_6m`, `n_failed_6m` and `recency_days` computed from recharges as of 2026-03-31 and a missing `None` from SQLite converted to NaN before scoring); (ii) takes `churn_probability` from the file, re-scores the subscriber with `outputs/churn_model.joblib` and asserts that the two agree to 4 decimals (the largest difference was 0.000000), then sets `risk_band` (High at 0.40 or above, Medium at 0.20 or above, otherwise Low); (iii) reads the segment from `outputs/segments.csv`; (iv) retrieves the top 3 policy chunks with the query "retention offer for a {risk_band} risk subscriber with {tenure_months} months tenure and {n_failed} failed recharges"; (v) calls the model with a system message starting with `RETENTION BRIEF` and a user message `FACTS:` (subscriber_id, risk_band, tenure_months and failed_recharges_6m as integers, segment), a blank line, `POLICY CONTEXT:` and the three chunks preceded by `[file name]`; (vi) validates the reply with a Pydantic `RetentionBrief` (subscriber_id, risk_band as a `Literal` of High, Medium, Low, recommended_action, policy_source), with the same parse-and-retry approach as task 3, plus consistency checks (the returned subscriber_id and risk_band must equal the ones sent, and policy_source must be the name of a real policy file). `outputs/retention_briefs.jsonl` has one line per subscriber with the facts and the validated brief.
+
+**All 15 briefs were valid and consistent** (15 of 15; 1 rate-limited response was recovered by the client's retry). Per risk band: **High 14, Medium 1, Low 0.**
+
+| subscriber_id | churn_probability | risk_band | tenure_months | failed_recharges_6m | segment | recommended_action |
+|---|---|---|---|---|---|---|
+| TP00798 | 0.8176 | High | 13 | 3 | Premium | auto-renew setup call and 7 day grace extension |
+| TP02346 | 0.7270 | High | 52 | 4 | Premium | auto-renew setup call and 7 day grace extension |
+| TP02228 | 0.5828 | High | 22 | 1 | Premium | loyalty discount of 15 percent |
+| TP00923 | 0.5319 | High | 46 | 1 | Premium | loyalty discount of 15 percent |
+| TP00986 | 0.7046 | High | 0 | 0 | At-Risk | free add-on pack for 2 months |
+| TP00453 | 0.5758 | High | 6 | 1 | At-Risk | free add-on pack for 2 months |
+| TP00061 | 0.6887 | High | 0 | 0 | At-Risk | free add-on pack for 2 months |
+| TP01620 | 0.6533 | High | 5 | 1 | At-Risk | free add-on pack for 2 months |
+| TP00188 | 0.6572 | High | 38 | 3 | Engaged Regulars | auto-renew setup call and 7 day grace extension |
+| TP02317 | 0.4429 | High | 34 | 2 | Premium | loyalty discount of 15 percent |
+| TP01548 | 0.3662 | Medium | 34 | 2 | Premium | no retention offer applies |
+| TP01015 | 0.4021 | High | 16 | 2 | Premium | loyalty discount of 15 percent |
+| TP00834 | 0.6513 | High | 10 | 2 | At-Risk | free add-on pack for 2 months |
+| TP00447 | 0.4435 | High | 1 | 0 | At-Risk | free add-on pack for 2 months |
+| TP02113 | 0.7454 | High | 50 | 3 | Engaged Regulars | auto-renew setup call and 7 day grace extension |
+
+Every brief carries `retention_offers_policy.txt` as its `policy_source`. Count per distinct recommended action:
+
+| Recommended action | Briefs |
+|---|---|
+| Offer a free add-on pack for 2 months. | 6 |
+| Offer an auto-renew setup call and a 7 day grace extension. | 4 |
+| Offer a loyalty discount of 15 percent on the next three recharges. | 4 |
+| No retention offer applies; keep monitoring the account. | 1 |
+
+The rule that can be verified from the policy text, checked against the briefs:
+
+| Rule | Subscribers | Briefs that follow it |
+|---|---|---|
+| High with 3 or more failed recharges: auto-renew setup call and grace extension | 4 | 4 |
+| Otherwise High with tenure of 12 months or more: loyalty discount of 15 percent | 4 | 4 |
+| Otherwise High: free add-on pack for 2 months | 6 | 6 |
+| Medium and Low: no offer | 1 | 1 |
+
+These counts depend on the Part B model. One subscriber, TP01015, has a churn probability of 0.4021, right on the High cut-off of 0.40, so on another library build it could be Medium (13 High and 2 Medium) and the offer counts would shift with it; what matters is that the counts agree with the probabilities and the rule.
 
 ## Limitations and Next Steps
 
-*To be completed.*
+**Limitations**
+
+1. **Synthetic data.** Everything is generated by `generate_data.py` with known structure and a fixed seed. Real subscriber data would be messier, so the model scores (F1 0.607, cost INR 54,900 on the test set) and the 99.3% R² of the spend model say little about performance on real subscribers.
+2. **A single time window.** Features are computed as of 2026-03-31 and the label is one month of churn (April 2026). There is no check across several months, so seasonality, drift and a time-ordered split are not tested.
+3. **A deterministic mock instead of a real language model.** `mock_llm.py` follows fixed rules, so the 97.26% few-shot accuracy, the 12 of 12 grounded answers and the validation-retry results would not carry over to a real model. The `LLM_MODE=live` switch exists but was never run against a real endpoint.
+4. **The priority list is built from test-set subscribers whose outcome is already known.** It illustrates the method, and the 12 of 15 churned figure is not a forward-looking evaluation. The test set is also small (480 subscribers, 103 churners), so the cost and recall estimates carry real uncertainty (the cross-validated F1 varies by about 0.06 between folds).
+5. **A thin retrieval-threshold margin.** The rejection threshold (0.319) is only 0.015 from each similarity range, it was tuned on the same 16 questions that it is evaluated on, and a different embedding build or a new question could land on the wrong side.
+6. **The spend model is applied outside the group that it learned from.** It was trained only on subscribers who stayed (the only ones with a next-cycle recharge) and is used to predict for subscribers who left; its individual coefficients are also unreliable because the viewing columns are highly collinear.
+7. **Fixed risk bands.** The 0.40 and 0.20 cut-offs are set by policy and not tuned, and TP01015 (0.4021) shows that one subscriber's offer can depend on a difference of 0.002 in the probability.
+
+**Next steps**
+
+- Validate on real data with a time-based split over several months, and calibrate the churn probabilities before they are used for decisions.
+- Evaluate the classifier, extractor and policy assistant with a real language model and a much larger labelled question set, and monitor the number of `manual_review` tickets.
+- Add a human review queue for multi-intent tickets and for `manual_review` records, and re-check the retrieval threshold whenever the embedding model or the policy documents change.
+- Re-estimate the cost of a missed churner and a needless offer from actual finance data, since the threshold choice depends on those two numbers.
+
 

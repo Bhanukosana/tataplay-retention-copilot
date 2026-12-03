@@ -29,7 +29,8 @@ def add_recharge_features(subs, rech):
     out = subs.copy()
     out["n_success_6m"] = out["subscriber_id"].map(ok.groupby("subscriber_id").size()).fillna(0).astype(int)
     out["n_failed_6m"] = out["subscriber_id"].map(bad.groupby("subscriber_id").size()).fillna(0).astype(int)
-    last_ok = out["subscriber_id"].map(ok.groupby("subscriber_id")["recharge_date"].max())
+    last_ok = ok.groupby("subscriber_id")["recharge_date"].max().reindex(out["subscriber_id"])
+    last_ok = pd.to_datetime(pd.Series(last_ok.values, index=out.index))      # same row order as `out`, NaT where none
     out["recency_days"] = (SNAP - last_ok).dt.days          # NaN where there is no successful recharge
     return out
 
