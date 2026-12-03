@@ -12,7 +12,7 @@ con = sqlite3.connect("data/tataplay.db")
 subs.to_sql("subscribers", con, if_exists="replace", index=False)
 rech.to_sql("recharges", con, if_exists="replace", index=False)
 plans.to_sql("plans", con, if_exists="replace", index=False)
-print("tables in database:", [r[0] .venvfor r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")])
+print("tables in database:", [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")])
 
 # ---------------------------------------------------------------- 2. read the queries file
 sql_text = open("sql/queries.sql").read()
